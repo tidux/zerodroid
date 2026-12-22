@@ -22,6 +22,9 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.serializer
 import pt.tiago.zerodroid.rpc.proto.InitializeParams
 import pt.tiago.zerodroid.rpc.proto.InitializeResult
+import pt.tiago.zerodroid.rpc.proto.OidcDeviceAuthParams
+import pt.tiago.zerodroid.rpc.proto.OidcRefreshResult
+import pt.tiago.zerodroid.rpc.proto.OidcSignOutResult
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
@@ -114,6 +117,8 @@ open class RpcClient(
     @Volatile private var initSentIdentity = false
     /** Ids of `initialize` requests sent on an already open socket (token renewal, revalidation). */
     private val reinitIds = ConcurrentHashMap.newKeySet<Long>()
+    /** Ids of certificate-authenticated `auth/refresh` and `auth/sign_out` calls; handled by caller. */
+    private val authMethodIds = ConcurrentHashMap.newKeySet<Long>()
     @Volatile private var running = false
     @Volatile private var failures = 0
     private var retryJob: Job? = null
@@ -238,9 +243,10 @@ open class RpcClient(
                     return
                 }
                 val atInitialize = inbound.id == initId || inbound.id in reinitIds
+                val isAuthMethod = inbound.id in authMethodIds
                 // Settle the request first: the callback may stop this client.
                 onFailure(gen, inbound)
-                if (inbound.error.code == RpcCodes.AUTH_REQUIRED) onAuthRequired(inbound.error.message, atInitialize)
+                if (!isAuthMethod && inbound.error.code == RpcCodes.AUTH_REQUIRED) onAuthRequired(inbound.error.message, atInitialize)
             }
         }
     }
@@ -346,6 +352,62 @@ open class RpcClient(
         } finally {
             pending.remove(id)
             reinitIds.remove(id)
+        }
+    }
+
+    /**
+     * Redeems the presenting device's daemon-held OIDC refresh grant over the mTLS socket.
+     * Admitted by the client certificate, so it works before or after `initialize`.
+     */
+    suspend fun refreshOidc(authProvider: String, timeoutMs: Long = 20_000): OidcRefreshResult {
+        val result = callAuthMethod(
+            "auth/refresh",
+            OidcDeviceAuthParams(authProvider),
+            OidcDeviceAuthParams.serializer(),
+            OidcRefreshResult.serializer(),
+            timeoutMs,
+        )
+        require(result.accessToken.isNotBlank()) { "The daemon returned an empty access token." }
+        return result
+    }
+
+    /**
+     * Deletes and revokes the presenting device's daemon-held OIDC refresh grant over mTLS.
+     * Admitted by the client certificate, so it works before or after `initialize`.
+     */
+    suspend fun signOutOidc(authProvider: String, timeoutMs: Long = 20_000): OidcSignOutResult =
+        callAuthMethod(
+            "auth/sign_out",
+            OidcDeviceAuthParams(authProvider),
+            OidcDeviceAuthParams.serializer(),
+            OidcSignOutResult.serializer(),
+            timeoutMs,
+        )
+
+    private suspend fun <P, R> callAuthMethod(
+        method: String,
+        params: P,
+        pSer: KSerializer<P>,
+        rSer: KSerializer<R>,
+        timeoutMs: Long,
+    ): R {
+        val h = handle ?: throw NotConnectedException()
+        val id = nextId.getAndIncrement()
+        val deferred = CompletableDeferred<JsonElement>()
+        pending[id] = deferred
+        authMethodIds.add(id)
+        try {
+            val encoded = ZdJson.encodeToJsonElement(pSer, params)
+            if (!h.send(encodeRequest(id, method, encoded))) throw NotConnectedException()
+            val result = try {
+                withTimeout(timeoutMs) { deferred.await() }
+            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                throw TimeoutException("The daemon did not answer $method in time")
+            }
+            return ZdJson.decodeFromJsonElement(rSer, result)
+        } finally {
+            pending.remove(id)
+            authMethodIds.remove(id)
         }
     }
 

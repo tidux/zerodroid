@@ -114,6 +114,9 @@ object ZeroDroidConnection {
     val signIn: StateFlow<SignInStatus> = _signIn.asStateFlow()
     private var expiryJob: Job? = null
     private val gate = SignInGate { System.currentTimeMillis() / 1000 }
+    private val refreshLock = Mutex()
+    /** Set when the daemon reports `auth/refresh` is unsupported or forbidden for this profile. */
+    @Volatile private var refreshUnavailable = false
     /** The bearer the live client presents; replaced in place when an OIDC sign-in is renewed. */
     @Volatile private var currentToken: String? = null
 
@@ -208,6 +211,7 @@ object ZeroDroidConnection {
         store.save(profile)
         vault.store(token)
         gate.onRenewed()
+        refreshUnavailable = false
         identity = loadIdentity(profile)
         approvals.clear()
         elicitation.clear()
@@ -242,6 +246,7 @@ object ZeroDroidConnection {
         // Same for the canvases saved from this daemon (queued before the bind the new phase triggers).
         if (updated.daemonKey() != current.daemonKey()) runCatching { canvas.migrate(current.daemonKey(), updated.daemonKey()) }
         gate.onRenewed()
+        refreshUnavailable = false
         currentToken = token.accessToken
         _phase.value = AppPhase.Paired(updated)
         scheduleExpiry(updated)
@@ -275,6 +280,7 @@ object ZeroDroidConnection {
                 val status = gate.status(profile)
                 _signIn.value = status
                 if (status == SignInStatus.Expired) {
+                    if (tryRefreshOidc(profile)) return@launch
                     expire()
                     return@launch
                 }
@@ -289,12 +295,42 @@ object ZeroDroidConnection {
         val profile = (_phase.value as? AppPhase.Paired)?.profile ?: return
         when (gate.onAuthRequired(profile, fromCurrentClient = from != null && _client.value === from, atInitialize = atInitialize)) {
             AuthAction.Ignore -> Unit
-            AuthAction.Expire -> expire()
+            AuthAction.Expire -> {
+                if (!tryRefreshOidc(profile)) expire()
+            }
             AuthAction.Reinitialize -> {
                 log("conn", "daemon asked to revalidate the OIDC sign-in; re-initializing with the same token")
                 if (!revalidateInPlace() && gate.canConnect(profile)) reconnectQuietly()
             }
         }
+    }
+
+    /**
+     * Attempts a silent device-bound `auth/refresh` on the live mTLS socket.
+     * Returns true when a fresh access token was obtained, stored, and applied.
+     */
+    private suspend fun tryRefreshOidc(profile: DaemonProfile): Boolean = refreshLock.withLock {
+        if (!profile.isOidc || refreshUnavailable) return@withLock false
+        val c = _client.value ?: return@withLock false
+        val provider = profile.authProvider ?: return@withLock false
+        val result = runCatching { c.refreshOidc(provider) }.getOrElse { t ->
+            if (t is pt.tiago.zerodroid.rpc.RpcException) {
+                val code = t.error.code
+                if (code == pt.tiago.zerodroid.rpc.RpcCodes.METHOD_NOT_FOUND ||
+                    code == pt.tiago.zerodroid.rpc.RpcCodes.FORBIDDEN ||
+                    code == pt.tiago.zerodroid.rpc.RpcCodes.AUTH_REQUIRED
+                ) {
+                    refreshUnavailable = true
+                }
+            }
+            log("conn", "OIDC auth/refresh failed: ${t.javaClass.simpleName}: ${t.message}")
+            return@withLock false
+        }
+        val now = System.currentTimeMillis() / 1000
+        val token = OidcToken(result.accessToken, now, result.expiresIn?.let { now + it })
+        onReauthenticated(token, newCert = null, gatewayCertSha256 = null)
+        log("conn", "OIDC sign-in refreshed silently via auth/refresh")
+        true
     }
 
     private fun expire() {
@@ -530,6 +566,13 @@ object ZeroDroidConnection {
 
     fun unpair() {
         scope.launch {
+            val profile = (_phase.value as? AppPhase.Paired)?.profile
+            val liveClient = _client.value
+            val provider = profile?.authProvider
+            if (profile?.isOidc == true && liveClient != null && provider != null) {
+                runCatching { liveClient.signOutOidc(provider, timeoutMs = 5_000) }
+                    .onFailure { log("conn", "OIDC auth/sign_out skipped: ${it.javaClass.simpleName}: ${it.message}") }
+            }
             stopClient()
             forget()
             _phase.value = AppPhase.Unpaired()
@@ -539,6 +582,7 @@ object ZeroDroidConnection {
     private suspend fun forget() {
         expiryJob?.cancel()
         gate.onRenewed()
+        refreshUnavailable = false
         _signIn.value = SignInStatus.NotOidc
         currentToken = null
         runCatching { store.profiles.first().forEach { store.remove(it.id) } }

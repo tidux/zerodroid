@@ -347,4 +347,60 @@ class RpcClientTest {
         assertEquals(0, rejected)
         client.stop()
     }
+
+    @Test
+    fun refreshOidcWorksPreInitAndDoesNotTriggerOnAuthRequired() = runTest(UnconfinedTestDispatcher()) {
+        val transport = FakeTransport()
+        val refusals = mutableListOf<String>()
+        val client = RpcClient(
+            transport, "wss://x/", { "tok" }, this,
+            onAuthRequired = { message, _ -> refusals += message },
+        )
+        client.start()
+
+        var refreshedToken: String? = null
+        launch { refreshedToken = client.refreshOidc("oidc.corp").accessToken }
+        val refreshFrame = ZdJson.parseToJsonElement(transport.sent.last()).jsonObject
+        assertEquals("auth/refresh", refreshFrame["method"]!!.jsonPrimitive.content)
+        assertEquals("oidc.corp", refreshFrame["params"]!!.jsonObject["auth_provider"]!!.jsonPrimitive.content)
+        val refreshId = refreshFrame["id"]!!.jsonPrimitive.content.toLong()
+        transport.reply(refreshId, """{"access_token":"fresh-token","expires_in":1800}""")
+        advanceTimeBy(1)
+        assertEquals("fresh-token", refreshedToken)
+
+        var failed = false
+        launch {
+            try {
+                client.refreshOidc("oidc.corp")
+            } catch (e: RpcException) {
+                failed = e.error.code == RpcCodes.AUTH_REQUIRED
+            }
+        }
+        val secondId = ZdJson.parseToJsonElement(transport.sent.last()).jsonObject["id"]!!.jsonPrimitive.content.toLong()
+        transport.error(secondId, RpcCodes.AUTH_REQUIRED, "refresh grant revoked")
+        advanceTimeBy(1)
+        assertTrue(failed)
+        assertTrue("onAuthRequired must not fire for auth/refresh", refusals.isEmpty())
+        client.stop()
+    }
+
+    @Test
+    fun signOutOidcSendsAuthProvider() = runTest(UnconfinedTestDispatcher()) {
+        val transport = FakeTransport()
+        val client = RpcClient(transport, "wss://x/", { "tok" }, this)
+        client.start()
+        var done = false
+        launch {
+            client.signOutOidc("oidc.corp")
+            done = true
+        }
+        val frame = ZdJson.parseToJsonElement(transport.sent.last()).jsonObject
+        assertEquals("auth/sign_out", frame["method"]!!.jsonPrimitive.content)
+        assertEquals("oidc.corp", frame["params"]!!.jsonObject["auth_provider"]!!.jsonPrimitive.content)
+        val id = frame["id"]!!.jsonPrimitive.content.toLong()
+        transport.reply(id, "{}")
+        advanceTimeBy(1)
+        assertTrue(done)
+        client.stop()
+    }
 }
